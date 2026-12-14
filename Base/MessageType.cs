@@ -17,4 +17,10 @@ public enum MessageType:ushort
     startGame,
     sceneReady,
     beginMatch,
+    
+    
+    heartbeat,
+
+
+    jump_Request,
 }

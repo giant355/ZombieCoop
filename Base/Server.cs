@@ -16,6 +16,8 @@ public class Server : MonoBehaviour
     public static int RoomPort;
 
 
+    [SerializeField] private HostClient hostClient;
+
     //用来进行计算和模拟的类，免得一些繁杂的无关变量（游戏场景逻辑的巨量变量）都放在服务器
     private SimulationWorld simulationWorld;
     private WorldSnapshot snapShotToSend = null;
@@ -29,38 +31,39 @@ public class Server : MonoBehaviour
 
 
     //记录玩家最新的输入
-    private readonly Dictionary<int, PlayerMove> clientsLastestInputs = new Dictionary<int, PlayerMove>();
-    public Dictionary<int, PlayerMove> ClientLastestInputs => clientsLastestInputs;
+    private readonly Dictionary<int, PlayerMovementInput> clientsLastestInputs = new Dictionary<int, PlayerMovementInput>();
+    public Dictionary<int, PlayerMovementInput> ClientLastestInputs => clientsLastestInputs;
     //连接回调只把 Socket 入队，主线程再登记
     private readonly ConcurrentQueue<Socket> clientSocketsQueue= new ConcurrentQueue<Socket>();
     //断线队列
     private readonly ConcurrentQueue<Socket> disconnectedClients = new ConcurrentQueue<Socket>();
-    private readonly ConcurrentQueue<(Socket Sender, IMessage Message)> receiveQueue = new ConcurrentQueue<(Socket, IMessage)>();
+    private readonly ConcurrentQueue<IMessage> receiveQueue = new ConcurrentQueue<IMessage>();
     private readonly Dictionary<Socket, ConcurrentQueue<byte[]>> sendQueues = new Dictionary<Socket, ConcurrentQueue<byte[]>>();
     private readonly List<Socket> clientSocketsList = new List<Socket>();
 
     /// <summary>主线程已登记的游客数，不含房主。</summary>
     public int ConnectedGuestCount => clientSocketsList.Count;
+    public bool CanStartMatch => Phase == RoomPhase.Loading && simulationWorld != null && loadingGuests.SetEquals(readyGuests);
 
 
+    private readonly HashSet<int> loadingGuests = new HashSet<int>();
+    private readonly HashSet<int> readyGuests = new HashSet<int>();
     private readonly Dictionary<Socket, int> playerIds = new Dictionary<Socket, int>();
     private readonly ConcurrentDictionary<IPEndPoint, int> udpEndpoints = new ConcurrentDictionary<IPEndPoint, int>();
     private readonly ConcurrentQueue<(int PlayerId, IPEndPoint Endpoint)> udpHellos = new ConcurrentQueue<(int, IPEndPoint)>();
-    private readonly ConcurrentQueue<(IPEndPoint Endpoint, PlayerMove Move)> udpMoves = new ConcurrentQueue<(IPEndPoint, PlayerMove)>();
+    private readonly ConcurrentQueue<(IPEndPoint Endpoint, PlayerMovementInput Move)> udpMovementInputs = new ConcurrentQueue<(IPEndPoint, PlayerMovementInput)>();
 
 
     private Queue<int> GuestPlayerIds = new Queue<int>(new int[] { 1,2,3});
+
+
+    private double nextHeartbeatAt;
 
 
     //消息类型&解析器注册表
     private readonly Dictionary<MessageType, MessageParser> messageTypeRegistry = new Dictionary<MessageType, MessageParser>();
     //消息处理器注册表
     private readonly Dictionary<Type, Action<IMessage>> handlersRegistry = new Dictionary<Type, Action<IMessage>>();
-    private readonly HashSet<Socket> loadingGuests = new HashSet<Socket>();
-    private readonly HashSet<Socket> readyGuests = new HashSet<Socket>();
-
-    public bool CanStartMatch => Phase == RoomPhase.Loading && simulationWorld != null &&
-        readyGuests.Count == loadingGuests.Count;
 
 
     /// <summary>
@@ -77,6 +80,7 @@ public class Server : MonoBehaviour
     {
         DontDestroyOnLoad(this.gameObject);
 
+        SceneManager.sceneLoaded += OnGameSceneLoaded;
     }
 
     public bool StartService()
@@ -87,11 +91,13 @@ public class Server : MonoBehaviour
             stopping = false;
 
             //为类型解析器注册表添加数据
-            messageTypeRegistry[MessageType.move_Input] = PlayerMove.Parser;
+            messageTypeRegistry[MessageType.move_Input] = PlayerMovementInput.Parser;
             messageTypeRegistry[MessageType.sceneReady] = SceneReady.Parser;
+            messageTypeRegistry[MessageType.jump_Request] = JumpRequest.Parser;
 
             //为消息处理器注册表添加数据
-
+            handlersRegistry[typeof(SceneReady)] = message => Handle_SceneReady((SceneReady)message);
+            handlersRegistry[typeof(JumpRequest)] = message => Handle_JumpRequest((JumpRequest)message);
 
             tcpSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             tcpSocket.Bind(new IPEndPoint(IPAddress.Any, 0));
@@ -110,10 +116,6 @@ public class Server : MonoBehaviour
             udpReceiveThread.IsBackground = true;
             udpReceiveThread.Start();
 
-            //添加房主input
-            clientsLastestInputs[0] = new PlayerMove();
-            //simulationWorld.AddPlayer(0);
-
             return true;
         }
         catch (Exception error)
@@ -126,7 +128,6 @@ public class Server : MonoBehaviour
             udpSocket?.Close();
             udpSocket = null;
 
-            clientsLastestInputs.Remove(0);
             Phase = RoomPhase.Offline;
 
             Debug.LogError("创建房间失败：" + error.Message);
@@ -144,8 +145,8 @@ public class Server : MonoBehaviour
 
             clientSocketsList.Remove(socket);
             playerIds.Remove(socket);
-            loadingGuests.Remove(socket);
-            readyGuests.Remove(socket);
+            loadingGuests.Remove(playerId);
+            readyGuests.Remove(playerId);
             sendQueues.Remove(socket);
             clientsLastestInputs.Remove(playerId);
 
@@ -183,7 +184,7 @@ public class Server : MonoBehaviour
             clientReceiveThread.Start();
 
             //为输入列表注册元素
-            clientsLastestInputs.Add(playerIds[socket], new PlayerMove());
+            clientsLastestInputs.Add(playerIds[socket], new PlayerMovementInput());
             sendQueues.Add(socket,new ConcurrentQueue<byte[]>());
 
             //对新连接的客户端发送第一条tcp消息，后续期待对方发送一条udp消息
@@ -206,25 +207,19 @@ public class Server : MonoBehaviour
             Debug.Log($"玩家 {hello.PlayerId} 的 UDP 地址已绑定：{hello.Endpoint}");
         }
 
-        while (udpMoves.TryDequeue(out var input))
+        while (udpMovementInputs.TryDequeue(out var input))
         {
             if (!udpEndpoints.TryGetValue(input.Endpoint, out int playerId)) continue;
             if (!clientsLastestInputs.ContainsKey(playerId)) continue;
             if (input.Move.TimeStamp <= clientsLastestInputs[playerId].TimeStamp) continue;
 
-            clientsLastestInputs[playerId] = input.Move;
+        if (input.Move.ViewYaw != clientsLastestInputs[playerId].ViewYaw) Debug.Log($"玩家 {playerId} 的 ViewYaw：{input.Move.ViewYaw:F1}°");
+            clientsLastestInputs[playerId] = input.Move;//TODO
         }
 
-        while (receiveQueue.TryDequeue(out var received))
+        while (receiveQueue.TryDequeue(out IMessage message))
         {
-            if (!playerIds.ContainsKey(received.Sender)) continue;
-            if (received.Message is SceneReady)
-            {
-                if (Phase == RoomPhase.Loading && loadingGuests.Contains(received.Sender) && readyGuests.Add(received.Sender))
-                    Debug.Log($"玩家 {playerIds[received.Sender]} 已加载场景");
-                continue;
-            }
-            HandleMessage(received.Message);
+            HandleMessage(message);
         }
 
         foreach (var clientSocket in clientSocketsList)
@@ -232,9 +227,18 @@ public class Server : MonoBehaviour
             _ = SendLoopAsync(clientSocket);
         }
 
+        //一秒发送一次心跳给游客
+        if (clientSocketsList.Count > 0 && Time.unscaledTimeAsDouble >= nextHeartbeatAt)
+        {
+            nextHeartbeatAt = Time.unscaledTimeAsDouble + 1.0;
+            Debug.Log($"[房主心跳入队] {System.DateTime.UtcNow:HH:mm:ss.fff}");
+            BoardcastTcpMessage(MessageCodec.EncodeTcpMessage(MessageType.heartbeat, new Heartbeat()));
+        }
+
         //simulate
         if (Phase != RoomPhase.Playing || simulationWorld == null) return;
 
+        hostClient.CaptureHostInput();
         snapShotToSend = simulationWorld.Simulate();
     }
 
@@ -320,22 +324,41 @@ public class Server : MonoBehaviour
             handler(message);
         }
     }
+
+    private void Handle_SceneReady(SceneReady ready)
+    {
+        if (Phase != RoomPhase.Loading || !loadingGuests.Contains(ready.PlayerId)) return;
+
+        if (readyGuests.Add(ready.PlayerId))
+            Debug.Log($"游客已就绪：{readyGuests.Count}/{loadingGuests.Count}");
+    }
+
+    private void Handle_JumpRequest(JumpRequest request)
+    {
+        if (Phase != RoomPhase.Playing) return;
+        if (!playerIds.ContainsValue(request.PlayerId)) return;
+        if (!simulationWorld.TryGetPlayer(request.PlayerId, out CharacterManager manager)) return;
+
+        manager.InputCollector.Submit_Jump(new JumpPacket { requested = true });
+    }
+
     //-----------------------------------------------------------------------
-    /// <summary>锁住大厅名单，准备加载游戏场景</summary>
+    /// <summary>锁住大厅名单，给每个客户端发送startGame</summary>
     public bool TryBeginLoading()
     {
         if (Phase != RoomPhase.Lobby) return false;
         Phase = RoomPhase.Loading;
+
         loadingGuests.Clear();
         readyGuests.Clear();
-        foreach (Socket guest in clientSocketsList) loadingGuests.Add(guest);
+        loadingGuests.UnionWith(playerIds.Values);
 
-        Boardcast(MessageCodec.EncodeTcpMessage(MessageType.startGame, new StartGame()));
+        BoardcastTcpMessage(MessageCodec.EncodeTcpMessage(MessageType.startGame, new StartGame()));
 
         return true;
     }
     //-----------------------------------------------------------------------杂项函数
-    private void Boardcast(byte[] bytes)
+    private void BoardcastTcpMessage(byte[] bytes)
     {
         foreach(var queue in sendQueues.Values)
         {
@@ -413,7 +436,7 @@ public class Server : MonoBehaviour
                     // 使用找到的解析器，跳过两字节类型编号，解析剩余正文
                     IMessage message = parser.ParseFrom(body, 2, body.Length - 2);
                     // 交给主线程处理
-                    receiveQueue.Enqueue((clientSocket, message));
+                    receiveQueue.Enqueue(message);
                 }
             }
         }
@@ -452,8 +475,8 @@ public class Server : MonoBehaviour
                             udpHellos.Enqueue((hello.PlayerId, endpoint));
                             break;
                         case MessageType.move_Input:
-                            PlayerMove playerMove = PlayerMove.Parser.ParseFrom(buffer, 2, count - 2);
-                            udpMoves.Enqueue((endpoint, playerMove));
+                            PlayerMovementInput playerMove = PlayerMovementInput.Parser.ParseFrom(buffer, 2, count - 2);
+                            udpMovementInputs.Enqueue((endpoint, playerMove));
                             break;
                         case MessageType.aimAngle:
                             //TODO
@@ -516,30 +539,39 @@ public class Server : MonoBehaviour
         }
     }
 
-    /// <summary>房主本地场景加载完成，但尚未进入比赛。</summary>
-    public void MarkLocalSceneReady(Scene scene)
+    private void OnGameSceneLoaded(Scene scene, LoadSceneMode mode)
     {
-        if (Phase != RoomPhase.Loading || !scene.isLoaded || simulationWorld != null) return;
-        foreach (GameObject root in scene.GetRootGameObjects())
+        if (scene.name != "GameScene" || Phase != RoomPhase.Loading) return;
+
+        var world = FindFirstObjectByType<SimulationWorld>();
+
+        if (world == null) 
         {
-            var world = root.GetComponentInChildren<SimulationWorld>(true);
-            if (world == null) continue;
-            world.Initialize(this);
-            simulationWorld = world;
-            return;
+            Debug.LogError("GameScene 中没有找到 SimulationWorld。"); return; 
         }
-        Debug.LogError("GameScene 中没有找到 SimulationWorld。");
+
+        world.Initialize(this);
+        simulationWorld = world;
     }
 
-    /// <summary>仅在所有当前房间成员就绪后接受房主确认。</summary>
+    /// <summary>
+    /// 为simulationWorld添加角色，广播BeginMatch
+    /// </summary>
     public bool TryBeginMatch(SceneSwitcher switcher)
     {
         if (!CanStartMatch || switcher == null || !switcher.TryEnterGame()) return false;
+
         simulationWorld.AddPlayer(0);
+
+        if (simulationWorld.TryGetPlayer(0, out var manager))
+            hostClient.BindLocalPlayer(manager);
+
         foreach (int playerId in playerIds.Values) simulationWorld.AddPlayer(playerId);
+
         Phase = RoomPhase.Playing;
-        Boardcast(MessageCodec.EncodeTcpMessage(MessageType.beginMatch, new BeginMatch()));
-        Debug.Log("游戏已开始：Playing");
+
+        BoardcastTcpMessage(MessageCodec.EncodeTcpMessage(MessageType.beginMatch, new BeginMatch()));
+
         return true;
     }
 }

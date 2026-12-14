@@ -22,12 +22,13 @@ public class GuestClient : Client
     /// 临时使用cube，之后会换成FPS controller rig
     /// </summary>
     /// TODO
-    private readonly Dictionary<int,GameObject> players = new Dictionary<int,GameObject>();
-    
+    private readonly PlayerReplicaRegistry playerReplicas = new PlayerReplicaRegistry();
+    private IReadOnlyDictionary<int, GameObject> players => playerReplicas.Players;
     
     [SerializeField] private SceneSwitcher sceneSwitcher;
+    /// <summary>收到startGame时，此值为true</summary>
     private bool startSceneRequested;
-    private bool localSceneReady;
+    private bool returningToMenu;
 
 
     private Socket tcpSocket;
@@ -47,6 +48,7 @@ public class GuestClient : Client
     private volatile bool connected;
     private volatile bool stopping;
 
+    /// <summary>已连接，未断联，已被分配id</summary>
     public bool HasJoinedRoom => connected && !stopping && localPlayerId > 0;
     public bool ConnectionStopped => stopping;
     public int AssignedPlayerId => localPlayerId;
@@ -56,15 +58,12 @@ public class GuestClient : Client
     [SerializeField] private int serverPort = 5050;
 
 
-    InterpolationClock clock = new InterpolationClock();
-    SnapshotBuffer<WorldSnapshot> snapshotBuffer = new SnapshotBuffer<WorldSnapshot>();
+    private readonly RemotePlayerInterpolation remoteInterpolation = new RemotePlayerInterpolation();
 
 
-    private double lastReconciledTimeStamp;
-
-
-    private ulong? latestRosterTick;
-    private readonly List<int> departedPlayers = new List<int>(4);
+    private LocalPlayerInput localInput;
+    private CharacterManager localCharacterManager;
+    private LocalNetMessageBuilder localNetMessageBuilder = new LocalNetMessageBuilder();
 
 
     //消息类型&解析器注册表
@@ -73,11 +72,16 @@ public class GuestClient : Client
     private readonly Dictionary<Type, Action<IMessage>> handlersRegistry = new Dictionary<Type, Action<IMessage>>();
 
 
-    //历史需要记录当时输入了什么（方向，在奔跑或跳跃吗），和帧间隔时间
-    private readonly SortedDictionary<double,(PlayerMove,float)> prediction_history = new SortedDictionary<double,(PlayerMove,float)>();
-
+    private readonly LocalPlayerPrediction localPrediction = new LocalPlayerPrediction();
 
     private bool sendingUdpInput;
+
+
+    private const double NormalHeartbeatTimeout = 5.0;
+    private const double LoadingHeartbeatTimeout = 40.0;//加载场景时，心跳设定为40秒才超时
+    private double heartbeatTimeoutSeconds = NormalHeartbeatTimeout;
+    private double heartbeatDeadline;
+
 
     //-----------------------------------------------------------------------开始相关
     public void ConnectToHost(string ip, int port)
@@ -91,12 +95,15 @@ public class GuestClient : Client
         messageTypeRegistry[MessageType.playerAssigned] = PlayerAssigned.Parser;
         messageTypeRegistry[MessageType.startGame] = StartGame.Parser;
         messageTypeRegistry[MessageType.beginMatch] = BeginMatch.Parser;
+        messageTypeRegistry[MessageType.heartbeat] = Heartbeat.Parser;
+
         //为消息处理器注册表添加数据
         handlersRegistry[typeof(WorldSnapshot)] = (message) => { Handle_WorldSnapshot((WorldSnapshot)message); }; 
         handlersRegistry[typeof(PlayerAssigned)] = (message) => { Handle_PlayerAssigned((PlayerAssigned)message); };
         handlersRegistry[typeof(StartGame)] = _ => Handle_StartGame();
         handlersRegistry[typeof(BeginMatch)] = _ => Handle_BeginMatch();
-        
+        handlersRegistry[typeof(Heartbeat)] = _ => Handle_Heartbeat();
+
         try
         {
             udpSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -187,6 +194,9 @@ public class GuestClient : Client
                 if (stopping) break;
 
                 MessageType messageType = (MessageType)((body[0] << 8) | body[1]);
+
+                if (messageType == MessageType.heartbeat)
+                    Debug.Log("receive hb");
                 // 按类型编号寻找解析器；未注册的类型跳过
                 if (messageTypeRegistry.TryGetValue(messageType, out MessageParser parser))
                 {
@@ -234,19 +244,33 @@ public class GuestClient : Client
 
     protected override void Update()
     {
-        base.Update();
+        if (returningToMenu) return;
 
-        
+        if (startSceneRequested && ConnectionStopped)
+        {
+            returningToMenu = true;
+            Debug.LogWarning("房主连接已断开，准备返回主界面。");
+
+            StartCoroutine(ReturnToMainMenu());
+
+            return;
+        }
+
+        base.Update();
 
         while(receiveQueue.TryDequeue(out IMessage message))
         {
             HandleMessage(message);
         }
 
-        clock.Advance(Time.unscaledDeltaTime);
+        if (HasJoinedRoom && Time.realtimeSinceStartupAsDouble >= heartbeatDeadline)
+        {
+            Debug.LogWarning($"房主心跳超时（{heartbeatTimeoutSeconds:0} 秒），断开连接。");
+            StopSending();
+            return;
+        }
 
-        //对其他玩家，敌人，场景进行插值
-        InterpolateSceneState();
+        remoteInterpolation.AdvanceAndApply(Time.unscaledDeltaTime, players, localPlayerId);
 
         sendSignal.Set();
     }
@@ -273,21 +297,20 @@ public class GuestClient : Client
         if (snapshot == null || SceneManager.GetActiveScene().name != "GameScene") 
             return;
 
-        SyncPlayerRoster(snapshot);
+        playerReplicas.SyncPlayerRoster(snapshot, BindLocalPlayer);//同步玩家名单
 
-        clock.OnSnapshotArrive(snapshot.Tick);
-        snapshotBuffer.Add(snapshot.Tick, snapshot);
+        remoteInterpolation.PushSnapshot(snapshot);
 
         //对本地玩家开始回滚重演
         if (snapshot.PlayerSnapshots.TryGetValue(localPlayerId, out var localState))
             ReconcileLocalPlayer(localState);
-
-        
     }
 
     private void Handle_PlayerAssigned(PlayerAssigned playerAssigned)
     {
         localPlayerId = playerAssigned.PlayerId;
+
+        RefreshHeartbeatDeadline();//准备开始接收心跳
         Debug.Log($"房主分配的玩家 ID：{localPlayerId}");
 
         if (localPlayerId <= 0) return;
@@ -308,104 +331,87 @@ public class GuestClient : Client
             return;
         }
     
-        if (!sceneSwitcher.StartGame(OnLocalSceneReady))
-        {
-            Debug.LogError("游客无法加载游戏场景，请检查过场 UI 和场景配置。", this);
-            return;
-        }
         startSceneRequested = true;
-        DontDestroyOnLoad(gameObject);
-    }
-    //-----------------------------------------------------------------------杂项函数
-    
 
-    private void OnLocalSceneReady(Scene scene)
-    {
-        if (!HasJoinedRoom || localSceneReady) return;
-        localSceneReady = true;
-        sendQueue.Enqueue(MessageCodec.EncodeTcpMessage(MessageType.sceneReady, new SceneReady()));
-        sendSignal.Set();
+        heartbeatTimeoutSeconds = LoadingHeartbeatTimeout;
+        RefreshHeartbeatDeadline();
+
+        DontDestroyOnLoad(gameObject);
+        sceneSwitcher.StartGame(SendSceneReady);
     }
 
     private void Handle_BeginMatch()
     {
-        if (localSceneReady && sceneSwitcher != null)
-            sceneSwitcher.TryEnterGame();
+        if (!startSceneRequested || sceneSwitcher == null) return;
+        if (!sceneSwitcher.TryEnterGame()) { Debug.LogWarning("收到开局通知，但本地游戏场景还没准备好。"); return; }
+    
+        heartbeatTimeoutSeconds = NormalHeartbeatTimeout;
+        RefreshHeartbeatDeadline();
+    
     }
 
-    private void SyncPlayerRoster(WorldSnapshot snapshot)
+    private void Handle_Heartbeat()
     {
-        //前半部分：删除过时的玩家
-        //由于udp的性质，老的快照可能后到，跳过这种情况
-        if (latestRosterTick.HasValue && snapshot.Tick <= latestRosterTick.Value) 
-            return;
+        RefreshHeartbeatDeadline();
+        Debug.Log("Heartbeat");
+    }
+    //-----------------------------------------------------------------------杂项函数
 
-        latestRosterTick = snapshot.Tick;
-
-        departedPlayers.Clear();
-        foreach (int id in players.Keys)
-        {
-            if (!snapshot.PlayerSnapshots.ContainsKey(id)) 
-                departedPlayers.Add(id);
-        }
-
-        foreach (int id in departedPlayers) 
-        {
-            Destroy(players[id]); players.Remove(id); 
-        }
-
-        //后半部分：添加新加入的玩家
-        foreach (var pair in snapshot.PlayerSnapshots)
-        {
-            var position = pair.Value.Position;
-
-            //如果已经快照里的玩家加入了players，就跳过
-            if (position == null || players.ContainsKey(pair.Key))
-                continue;
-
-            GameObject prefab = Resources.Load<GameObject>($"Prefabs/Player_{pair.Key}");
-
-            if (prefab == null)
-            {
-                Debug.LogError($"找不到Player_{pair.Key}对应的预制体");
-                continue;
-            }
-
-            var player = Instantiate(prefab, new Vector3(position.X, position.Y, position.Z), Quaternion.identity);
-            player.name = $"Player_{pair.Key}";
-            players.Add(pair.Key, player);
-        }
+    /// <summary>
+    /// 更新心跳超时时间线
+    /// </summary>
+    private void RefreshHeartbeatDeadline()
+    {
+        heartbeatDeadline = Time.realtimeSinceStartupAsDouble + heartbeatTimeoutSeconds;//截止时间 = 游戏已运行的真实秒数 + 允许等待的秒数
     }
 
-    protected override void SendMoveInput_And_AimAngle()
+    private IEnumerator ReturnToMainMenu()
+    {
+        //获取sceneSwitcher的operation
+        AsyncOperation loadingOperation = sceneSwitcher != null ? sceneSwitcher.GameLoadOperation : null;
+        if (loadingOperation != null && !loadingOperation.isDone) 
+            yield return loadingOperation;
+
+        yield return SceneManager.LoadSceneAsync("MainMenu_CoopUI", LoadSceneMode.Single);
+        Destroy(gameObject);
+    }
+
+    private void SendSceneReady()
+    {
+        if (!HasJoinedRoom) return;
+
+        sendQueue.Enqueue(MessageCodec.EncodeTcpMessage(MessageType.sceneReady, new SceneReady { PlayerId = localPlayerId }));
+    }
+
+    private void BindLocalPlayer(int id, GameObject player)
+    {
+        if (id != localPlayerId) return;
+
+        localCharacterManager = player.GetComponent<CharacterManager>();
+        if (localCharacterManager == null) return;
+
+        if (localInput == null) localInput = player.AddComponent<LocalPlayerInput>();
+
+        localInput.Initialize(localCharacterManager.InputCollector);
+        localNetMessageBuilder.Initialize(localCharacterManager);
+
+        if (player.TryGetComponent<AudioListener>(out var listener))
+        {
+            listener.enabled = true;
+            AudioManager.Instance.SetListener(listener.transform);
+        }
+
+        Camera cam = player.GetComponentInChildren<Camera>(true);
+        if (cam != null) cam.enabled = true;
+    }
+
+    protected override void Send_PlayerMovementInput()
     {
         if (!connected || stopping || localPlayerId <= 0 || sendingUdpInput) return;
 
-        byte[] packet = MessageCodec.EncodeUdpMessage(MessageType.move_Input, playerMove);
+        byte[] packet = MessageCodec.EncodeUdpMessage(MessageType.move_Input, playerMovementInput);
         var host = new IPEndPoint(IPAddress.Parse(serverIp), serverPort);
         _ = SendUdpInputAsync(packet, host);
-    }
-
-    private void InterpolateSceneState()
-    {
-        if(snapshotBuffer.TrySample(clock.RenderTick,out WorldSnapshot from,out WorldSnapshot to,out double alpha))
-        {
-            foreach(var player in players)
-            {
-                int id = player.Key;
-                //跳过本地玩家
-                if (id == localPlayerId || player.Value == null) continue;
-                if (!from.PlayerSnapshots.TryGetValue(id, out var playerSnapshot_from) || !to.PlayerSnapshots.TryGetValue(id, out var playerSnapshot_to)) continue;
-
-                var a = playerSnapshot_from.Position;
-                var b = playerSnapshot_to.Position;
-                if (a == null || b == null) continue;
-
-                Vector3 fromPosition = new Vector3(a.X, a.Y, a.Z);
-                Vector3 toPosition = new Vector3(b.X, b.Y, b.Z);
-                player.Value.transform.position = Vector3.Lerp(fromPosition, toPosition, (float)alpha);
-            }
-        }
     }
 
     /// <summary>
@@ -413,32 +419,10 @@ public class GuestClient : Client
     /// </summary>
     private void ReconcileLocalPlayer(PlayerSnapshot snapshot)
     {
-        double ack = snapshot.TimeStamp;
-        if (ack<=lastReconciledTimeStamp || snapshot.Position == null) return;
-        if (!players.TryGetValue(localPlayerId, out var player)) return;
-
-        //position是重算后的理想位置
-        Vector3 position = new Vector3(snapshot.Position.X, snapshot.Position.Y, snapshot.Position.Z);
-        List<double> confirmedKeys = new List<double>();
-
-        foreach(var history in prediction_history)
-        {
-            if(ack >= history.Key)
-            {
-                confirmedKeys.Add(history.Key);
-                continue;
-            }
-
-            var(moveInput,deltaTime) = history.Value;
-            position += new Vector3(moveInput.InputX *3* deltaTime, 0f, moveInput.InputZ *3* deltaTime);
-        }
-
-        Vector3 correctingValue = position - player.transform.position;
-        player.transform.position += 0.1f * correctingValue;
-        foreach (double key in confirmedKeys) 
-            prediction_history.Remove(key);
-
-        lastReconciledTimeStamp = ack;
+        if (snapshot.Position == null || !players.TryGetValue(localPlayerId, out var player) || player == null) return;
+        var authoritative = new Vector3(snapshot.Position.X, snapshot.Position.Y, snapshot.Position.Z);
+        if (localPrediction.TryReconcile(player.transform.position, authoritative, snapshot.TimeStamp, out var corrected))
+            player.transform.position = corrected;
     }
 
     private async Task SendUdpInputAsync(byte[] packet, IPEndPoint host)
@@ -471,28 +455,30 @@ public class GuestClient : Client
     }
 
     /// <summary>
-    /// 为当前帧的playerMove的tickStamp赋值，并将其加入moveInput_history
+    /// 在插值时钟和本地玩家就绪后，采集移动与视角输入，发送带时间戳的移动消息，并立即更新本地预测位置。
+    /// 本次预测步骤会存入历史，供收到权威快照后校正和重播。
     /// </summary>
-    protected override void MoveInput_And_Prediction()
+    protected override void ProcessLocalMovementInput()
     {
-        //如果时钟还没有更新，那移动输入也没有意义，直接返回
-        if (!clock.IsInitialized || !players.TryGetValue(localPlayerId, out var localPlayer) || localPlayer == null) 
-          return;
+        if (!players.TryGetValue(localPlayerId, out var localPlayer) || localPlayer == null)
+            return;
 
-        base.MoveInput_And_Prediction();
+        if (localInput == null || localCharacterManager == null) return;
+        localInput.CaptureInput();//采集输入后，inputSnapshot发生变化
+        InputSnapshot inputSnapshot = localCharacterManager.InputCollector.Collect();//取得这次的inputSnapshot，此操作会顺带将inputSnapshot换成新的
+        Debug.Log($"游客输入：{inputSnapshot.Move.moveInput}");
+        localNetMessageBuilder.CaptureBlackboardRequest(sendQueue,inputSnapshot,localPlayerId);
+        localCharacterManager.Simulate(inputSnapshot,Time.deltaTime);
+        playerMovementInput = localNetMessageBuilder.GetPlayerMovementInput();
 
-        //unscaledTime的双精度版本
         double tickStamp = Time.unscaledTimeAsDouble;
-        playerMove.TimeStamp = tickStamp;
+        playerMovementInput.TimeStamp = tickStamp;
 
-        SendMoveInput_And_AimAngle();
+        Send_PlayerMovementInput();
 
-        //开始预测
-        //之后会换成controller.move()
-        Vector3 displacement = new Vector3 { x = moveInput.x *3* Time.deltaTime, y = 0, z = moveInput.y *3* Time.deltaTime };
-        localPlayer.transform.position += displacement;
-
-        prediction_history.Add(tickStamp, (new PlayerMove(playerMove),Time.deltaTime));
+        var bb = localCharacterManager.BB;
+        var step = new PredictionStep(bb.Movement.controllerWorldVelocity, bb.Aim.viewYaw, Time.deltaTime);
+        localPrediction.PutIntoHistory(localPlayer.transform.position, tickStamp, step);
     }
 }
 

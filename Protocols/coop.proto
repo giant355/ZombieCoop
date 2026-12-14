@@ -2,43 +2,59 @@
 
 option csharp_namespace = "HostAuthorityDemo.Protocol";
 
-message StartGame 
-{
+message StartGame {}
 
+message SceneReady 
+{
+  int32 player_id = 1;
 }
 
-message PlayerAssigned 
-{
+message BeginMatch {}
+
+message Heartbeat {}//为什么房主每帧会发快照给游客，还需要心跳？因为在游戏loading时房主并不会发送快照给游客
+
+message PlayerAssigned {
 	int32 player_id = 1; 
 }
 
-message UdpHello 
-{
+message UdpHello {
 	int32 player_id = 1; 
 }
 
-message PlayerMove {
-  // 左右方向：A = -1，D = 1，未按或同时按下 = 0。
-  float input_x = 1;
-  // 前后方向：S = -1，W = 1，未按或同时按下 = 0。
-  float input_z = 2;
-
-  bool running = 3;
-
-  bool jumpRequest = 4;
-
-  double timeStamp = 5;
+message PlayerMovementInput {
+  Vec2 moveInput    = 1;
+  bool running      = 2;
+  float view_yaw    = 3;
+  float aim_pitch   = 4;
+  bool wants_crouch = 5;
+  double timeStamp  = 6;
 }
 
-message Postion{
+message Vec2{
+	float x = 1;
+	float y = 2;
+}
+
+message Vec3{
 	float x = 1;
 	float y = 2;
 	float z = 3;
 }
 
 message PlayerSnapshot {
-  Postion position = 1;
-  double timeStamp = 2;
+  Vec3 position = 1;
+  double timeStamp = 3;
+
+  // 移动状态
+  Vec3 velocity = 4;
+  bool is_grounded = 5;
+  bool is_crouching = 6;
+
+  // 姿态
+  float view_yaw = 2;
+  float model_yaw = 7;
+  float aim_pitch = 8;
+  int32 turn_in_place = 9;
 }
 
 message WorldSnapshot {
@@ -49,6 +65,7 @@ message WorldSnapshot {
   //TODO：场景物品信息
 }
 
-// 仅用于开局流程的 TCP 控制消息。
-message SceneReady {}
-message BeginMatch {}
+message JumpRequest
+{
+	int32 player_id = 1;
+}

@@ -7,19 +7,37 @@ public sealed class RoomSessionController : MonoBehaviour
     [SerializeField] private MainMenuUI mainMenu;
     [SerializeField] private GuestClient guestClient;
 
+
     private enum JoinView { None, Connecting, Joined, Failed, Disconnected }
     private JoinView displayedJoinView;
     private string joinEndpoint;
     private int displayedGuestCount = -1;
-    private SceneSwitcher matchSwitcher;
+
+    private bool hostReadyLastFrame;
 
     // 在 Unity 主线程更新文字；不从 Socket 回调直接访问 UI。
+    //LateUpdate()，是为了让 Server.Update() 先处理消息，再让控制器用这一帧更新后的状态显示提示
     private void LateUpdate()
     {
         if (mainMenu == null) return;
+
+        if (server != null && server.Phase == RoomPhase.Loading)
+        {
+            bool ready = server.CanStartMatch;
+            mainMenu.SetHostReady(ready);
+
+            if (ready && hostReadyLastFrame && Input.anyKeyDown)
+                server.TryBeginMatch(GetComponent<SceneSwitcher>());
+
+            hostReadyLastFrame = ready;
+        }
+        else
+        {
+            hostReadyLastFrame = false;
+        }
+
         if (server != null && server.Phase == RoomPhase.Lobby) RefreshGuestCount();
-        if (matchSwitcher != null && server != null && server.Phase == RoomPhase.Loading)
-            matchSwitcher.ShowHostReady(server.CanStartMatch);
+
         if (guestClient != null && joinEndpoint != null) RefreshJoinStatus();
     }
 
@@ -102,7 +120,7 @@ public sealed class RoomSessionController : MonoBehaviour
         guestClient.ConnectToHost(parts[0], int.Parse(parts[1]));
     }
 
-    /// <summary>房间创建后才允许加载游戏场景。</summary>
+    /// <summary>房间创建后才允许加载游戏场景,（在inspector里被startButton绑定）</summary>
     public void RequestStartGame()
     {
         if (server == null || server.Phase != RoomPhase.Lobby)
@@ -111,19 +129,14 @@ public sealed class RoomSessionController : MonoBehaviour
             return;
         }
 
-        matchSwitcher = GetComponent<SceneSwitcher>();
-        if (matchSwitcher == null || !matchSwitcher.CanLoad)
+        var switcher = GetComponent<SceneSwitcher>();
+        if (switcher == null)
         {
-            Debug.LogError("请检查 SceneSwitcher、过场 UI 和游戏场景配置。", this);
+            Debug.LogError("RoomSessionRoot 未挂 SceneSwitcher。", this);
             return;
         }
 
         if (!server.TryBeginLoading()) return;
-        matchSwitcher.StartGame(server.MarkLocalSceneReady, ConfirmStartMatch);
-    }
-
-    private void ConfirmStartMatch()
-    {
-        server.TryBeginMatch(matchSwitcher);
+        switcher.StartGame();
     }
 }
